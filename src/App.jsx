@@ -244,7 +244,7 @@ export default function App() {
       <header className="top-bar">
         <div className="brand-pill">
           <span className={`live-dot ${isCameraOn ? "active" : ""}`} />
-          <span className="brand-title">SleepGuard</span>
+          <span className="brand-title">SleepGuard-Real-Time AI Drowsiness & Sleep Detector</span>
           <span className="status-tag">{status}</span>
         </div>
 
