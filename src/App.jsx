@@ -5,16 +5,19 @@ import "./App.css";
 const LEFT_EYE = [362, 385, 387, 263, 373, 380];
 const RIGHT_EYE = [33, 160, 158, 133, 153, 144];
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const SLEEP_HOLD_MS = 1500; // 1.5 seconds continuous closed eyes
 
-function getDistance(p1, p2) {
-  return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+function getPixelDistance(p1, p2, width, height) {
+  const dx = (p1.x - p2.x) * width;
+  const dy = (p1.y - p2.y) * height;
+  return Math.hypot(dx, dy);
 }
 
-function calculateEAR(landmarks, indices) {
+function calculateEAR(landmarks, indices, width, height) {
   const [p1, p2, p3, p4, p5, p6] = indices.map((i) => landmarks[i]);
-  const vertical1 = getDistance(p2, p6);
-  const vertical2 = getDistance(p3, p5);
-  const horizontal = getDistance(p1, p4);
+  const vertical1 = getPixelDistance(p2, p6, width, height);
+  const vertical2 = getPixelDistance(p3, p5, width, height);
+  const horizontal = getPixelDistance(p1, p4, width, height);
   return (vertical1 + vertical2) / (2.0 * horizontal);
 }
 
@@ -23,7 +26,7 @@ export default function App() {
   const landmarkerRef = useRef(null);
   const streamRef = useRef(null);
   const animationRef = useRef(null);
-  const closedFramesRef = useRef(0);
+  const eyesClosedStartRef = useRef(null);
   const episodeCountedRef = useRef(false);
   const audioCtxRef = useRef(null);
   const soundEnabledRef = useRef(true);
@@ -34,12 +37,10 @@ export default function App() {
   const [isCameraOn, setIsCameraOn] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
 
-  // New tracking states
   const [sleepCount, setSleepCount] = useState(0);
   const [sleepTimestamps, setSleepTimestamps] = useState([]);
   const [recentSleepsCount, setRecentSleepsCount] = useState(0);
 
-  // Har 5 second mein check karein ki 5 minute se purane timestamps hatt jayein
   useEffect(() => {
     const updateWindow = () => {
       const cutoff = Date.now() - FIVE_MINUTES_MS;
@@ -96,34 +97,57 @@ export default function App() {
     const landmarker = landmarkerRef.current;
 
     if (video && video.readyState >= 2 && landmarker && streamRef.current) {
-      const results = landmarker.detectForVideo(video, performance.now());
+      const now = performance.now();
+      const results = landmarker.detectForVideo(video, now);
 
       if (results.faceLandmarks?.length > 0) {
         const landmarks = results.faceLandmarks[0];
+        const vw = video.videoWidth || 640;
+        const vh = video.videoHeight || 480;
+
+        // 1. Aspect-ratio corrected EAR
         const avgEAR =
-          (calculateEAR(landmarks, LEFT_EYE) + calculateEAR(landmarks, RIGHT_EYE)) / 2;
+          (calculateEAR(landmarks, LEFT_EYE, vw, vh) +
+            calculateEAR(landmarks, RIGHT_EYE, vw, vh)) /
+          2;
 
         setEarValue(avgEAR.toFixed(2));
 
-        if (avgEAR < 0.21) {
-          closedFramesRef.current += 1;
-          if (closedFramesRef.current > 45) {
+        // 2. MediaPipe EyeBlink blendshapes (0 = open, 1 = fully closed)
+        let avgBlinkScore = 0;
+        if (results.faceBlendshapes?.length > 0) {
+          const categories = results.faceBlendshapes[0].categories;
+          const leftBlink =
+            categories.find((c) => c.categoryName === "eyeBlinkLeft")?.score || 0;
+          const rightBlink =
+            categories.find((c) => c.categoryName === "eyeBlinkRight")?.score || 0;
+          avgBlinkScore = (leftBlink + rightBlink) / 2;
+        }
+
+        // Dono signals verify karein taaki phone/laptop par false alarm na ho
+        const areEyesClosed = avgEAR < 0.19 && avgBlinkScore > 0.55;
+
+        if (areEyesClosed) {
+          if (!eyesClosedStartRef.current) {
+            eyesClosedStartRef.current = Date.now();
+          }
+
+          if (Date.now() - eyesClosedStartRef.current >= SLEEP_HOLD_MS) {
             setIsSleeping(true);
             triggerAlarm();
 
-            // Ek baar aankh band hone par sirf +1 count ho
             if (!episodeCountedRef.current) {
               episodeCountedRef.current = true;
-              const now = Date.now();
+              const ts = Date.now();
               setSleepCount((prev) => prev + 1);
               setSleepTimestamps((prev) => [
-                ...prev.filter((ts) => ts >= now - FIVE_MINUTES_MS),
-                now,
+                ...prev.filter((item) => item >= ts - FIVE_MINUTES_MS),
+                ts,
               ]);
             }
           }
         } else {
-          closedFramesRef.current = 0;
+          eyesClosedStartRef.current = null;
           episodeCountedRef.current = false;
           setIsSleeping(false);
         }
@@ -170,7 +194,7 @@ export default function App() {
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-    closedFramesRef.current = 0;
+    eyesClosedStartRef.current = null;
     episodeCountedRef.current = false;
     setIsCameraOn(false);
     setIsSleeping(false);
@@ -194,12 +218,13 @@ export default function App() {
             delegate: "GPU",
           },
           runningMode: "VIDEO",
+          outputFaceBlendshapes: true,
           numFaces: 1,
         });
 
         if (isCancelled) return;
         landmarkerRef.current = faceLandmarker;
-        setStatus("Ready"); // Automatic camera start hata diya
+        setStatus("Ready");
       } catch (err) {
         console.error("Model Load Error:", err);
         setStatus("AI Load Error");
@@ -216,7 +241,6 @@ export default function App() {
 
   return (
     <main className={`app-shell ${isSleeping ? "is-alert" : ""}`}>
-      {/* Top Floating Bar */}
       <header className="top-bar">
         <div className="brand-pill">
           <span className={`live-dot ${isCameraOn ? "active" : ""}`} />
@@ -238,9 +262,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Split Stage: Left Camera + Right Insights Card */}
       <section className="stage-grid">
-        {/* Left: Compact Camera Feed */}
         <div className={`camera-box ${isSleeping ? "alert-ring" : ""}`}>
           <video
             ref={videoRef}
@@ -266,7 +288,6 @@ export default function App() {
           )}
         </div>
 
-        {/* Right: Sleep Analytics & Mood Panel */}
         <aside className="insights-panel">
           <div className="panel-top">
             <span className="panel-heading">SESSION INSIGHTS</span>
@@ -275,20 +296,16 @@ export default function App() {
             </button>
           </div>
 
-          {/* 1. How many times sleep detected */}
           <div className="stat-block">
             <span className="stat-label">SLEEP DETECTED</span>
             <div className="stat-row">
               <span className="stat-number">{sleepCount}</span>
-              <span className="stat-sub">
-                {recentSleepsCount} in last 5 min
-              </span>
+              <span className="stat-sub">{recentSleepsCount} in last 5 min</span>
             </div>
           </div>
 
           <div className="panel-divider" />
 
-          {/* 2. Mood: Active or Sleepy */}
           <div className="stat-block">
             <span className="stat-label">CURRENT MOOD</span>
             <div className="mood-row">
@@ -301,7 +318,6 @@ export default function App() {
 
           <div className="panel-divider" />
 
-          {/* 3. Suggestion Box */}
           <div className={`suggestion-box ${isSleepyMood ? "warn" : "normal"}`}>
             <span className="suggestion-label">SUGGESTION</span>
             <p className="suggestion-text">
@@ -313,7 +329,6 @@ export default function App() {
         </aside>
       </section>
 
-      {/* Bottom Minimal Metrics Dock */}
       <footer className="bottom-dock">
         <div className="metric-card">
           <span className="metric-label">EYE RATIO</span>
